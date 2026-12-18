@@ -1,9 +1,7 @@
 # -*- coding: UTF-8 -*-
 
 import requests
-import json
 import time
-import random
 import os
 from requests.exceptions import RequestException
 from collections import defaultdict
@@ -17,211 +15,133 @@ gold_bean_url = "https://m.jlc.com/api/appPlatform/center/assets/selectPersonalA
 seventh_day_url = "https://m.jlc.com/api/activity/sign/receiveVoucher"
 
 
-# ======== 工具函数 ========
+class SignError(Exception):
+    """只包含可公开的错误描述，不包含原始响应、请求头或密钥。"""
 
-def mask_account(account):
-    """用于打印时隐藏部分账号信息"""
-    if len(account) >= 4:
-        return account[:2] + '****' + account[-2:]
-    return '****'
-
-
-def mask_json_customer_code(data):
-    """递归地脱敏 JSON 中的 customerCode 字段"""
-    if isinstance(data, dict):
-        new_data = {}
-        for k, v in data.items():
-            if k == "customerCode" and isinstance(v, str):
-                new_data[k] = v[:1] + "xxxxx" + v[-2:]
-            else:
-                new_data[k] = mask_json_customer_code(v)
-        return new_data
-    elif isinstance(data, list):
-        return [mask_json_customer_code(i) for i in data]
-    else:
-        return data
-
-
-# ======== 推送通知 ========
 
 def send_msg_by_server(send_key, title, content):
-    push_url = f'https://sctapi.ftqq.com/{send_key}.send'
-    data = {
-        'title': title,
-        'desp': content
-    }
     try:
-        response = requests.post(push_url, data=data, timeout=15)
-        response.raise_for_status()
-        return response.json()
-    except RequestException as e:
-        print(f"❌ 推送请求异常: {str(e)}")
-        return None
-    except Exception as e:
-        print(f"❌ 推送未知异常: {str(e)}")
-        return None
+        response = requests.post(f'https://sctapi.ftqq.com/{send_key}.send',
+                                 data={'title': title, 'desp': content},
+                                 timeout=15, allow_redirects=False)
+        payload = response.json()
+        return (response.status_code == 200 and isinstance(payload, dict)
+                and payload.get('code') == 0)
+    except (RequestException, ValueError):
+        # 异常中的完整 URL 可能含有 SendKey。
+        return False
 
 
-# ======== 单个账号签到逻辑 ========
+def request_json(endpoint, headers, stage, attempts=1):
+    # 仅查询余额可重试。签到、领奖可能已生效，响应丢失不能自动重放。
+    for attempt in range(1, attempts + 1):
+        try:
+            response = requests.get(endpoint, headers=headers, timeout=15,
+                                    allow_redirects=False)
+        except (requests.Timeout, requests.ConnectionError):
+            reason = '网络连接失败或超时'
+        except RequestException:
+            raise SignError(f'{stage}：请求异常') from None
+        else:
+            code = response.status_code
+            if code in (401, 403):
+                raise SignError(f'{stage}：HTTP {code}，授权被拒绝，请检查账号授权。')
+            if 200 <= code < 300:
+                try:
+                    result = response.json()
+                except ValueError:
+                    raise SignError(f'{stage}：响应不是有效 JSON') from None
+                if not isinstance(result, dict):
+                    raise SignError(f'{stage}：返回格式异常')
+                if str(result.get('code')) in ('401', '403'):
+                    raise SignError(f'{stage}：服务端拒绝授权，请检查账号授权。')
+                return result
+            reason = f'HTTP {code}'
+            if not 500 <= code < 600:
+                raise SignError(f'{stage}：{reason}')
+        if attempt == attempts:
+            raise SignError(f'{stage}：{reason}')
+        time.sleep(5 * attempt)
 
-def sign_in(access_token, retries=3, backoff=10):
+
+def balance(headers, stage, attempts=1):
+    result = request_json(gold_bean_url, headers, stage, attempts)
+    data = result.get('data')
+    if result.get('success') is False or not isinstance(data, dict):
+        raise SignError(f'{stage}：无法取得账户资产，请检查登录状态或接口返回。')
+    value = data.get('integralVoucher')
+    if type(value) is int or (isinstance(value, str) and value.isdecimal()):
+        return int(value)
+    raise SignError(f'{stage}：无法确认金豆余额')
+
+
+def sign_in(access_token):
     headers = {
         'X-JLC-AccessToken': access_token,
         'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_2_1 like Mac OS X) '
                       'AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Html5Plus/1.0 (Immersed/20) JlcMobileApp',
     }
 
-    for attempt in range(1, retries + 1):
-        try:
-            # 1. 获取金豆信息（先获取，用于获取 customer_code）
-            bean_response = requests.get(gold_bean_url, headers=headers, timeout=15)
-            bean_response.raise_for_status()
-            bean_result = bean_response.json()
-
-            # 获取 customerCode
-            customer_code = bean_result['data']['customerCode']
-            integral_voucher = bean_result['data']['integralVoucher']
-
-            # 2. 执行签到请求
-            sign_response = requests.get(url, headers=headers, timeout=15)
-            sign_response.raise_for_status()
-            sign_result = sign_response.json()
-
-            # 检查签到是否成功
-            if not sign_result.get('success'):
-                message = sign_result.get('message', '未知错误')
-                if '已经签到' in message:
-                    print(f"ℹ️ [账号{mask_account(customer_code)}] 今日已签到")
-                    return None  # 今日已签到，不返回消息
-                else:
-                    print(f"❌ [账号{mask_account(customer_code)}] 签到失败 - {message}")
-                    return None  # 签到失败，不返回消息
-
-            # 解析签到数据
-            data = sign_result.get('data', {})
-
-            # 安全地获取 gainNum 和 status
-            gain_num = data.get('gainNum') if data else None
-            status = data.get('status') if data else None
-
-            # 处理签到结果
-            if status and status > 0:
-                if gain_num is not None and gain_num != 0:
-                    print(f"✅ [账号{mask_account(customer_code)}] 今日签到成功")
-                    return f"✅ 账号({mask_account(customer_code)})：获取{gain_num}个金豆，当前总数：{integral_voucher + gain_num}"
-                else:
-                    # 第七天特殊处理
-                    seventh_response = requests.get(seventh_day_url, headers=headers, timeout=15)
-                    seventh_response.raise_for_status()
-                    seventh_result = seventh_response.json()
-
-                    if seventh_result.get("success"):
-                        print(f"🎉 [账号{mask_account(customer_code)}] 第七天签到成功")
-                        return f"🎉 账号({mask_account(customer_code)})：第七天签到成功，当前金豆总数：{integral_voucher + 8}"
-                    else:
-                        print(f"ℹ️ [账号{mask_account(customer_code)}] 第七天签到失败，无金豆获取")
-                        return None
-            else:
-                print(f"ℹ️ [账号{mask_account(customer_code)}] 今日已签到或签到失败")
-                return None
-
-        except RequestException as e:
-            print(f"⚠️ [账号{mask_account(access_token)}] 第{attempt}次请求失败: {str(e)}")
-            if attempt < retries:
-                wait = backoff * attempt
-                print(f"⏳ {wait} 秒后重试...")
-                time.sleep(wait)
-            else:
-                print(f"❌ [账号{mask_account(access_token)}] 已重试 {retries} 次，放弃")
-                return None
-        except KeyError as e:
-            print(f"❌ [账号{mask_account(access_token)}] 数据解析失败: 缺少键 {str(e)}")
+    before = balance(headers, '签到前查询余额', attempts=3)
+    result = request_json(url, headers, '签到')
+    if not result.get('success'):
+        message = str(result.get('message') or '')
+        if any(word in message for word in ('已经签到', '今日已签到', '今天已签到')):
             return None
-        except Exception as e:
-            print(f"❌ [账号{mask_account(access_token)}] 未知错误: {str(e)}")
-            return None
+        raise SignError('签到未成功，请在嘉立创核对签到状态。')
+    data = result.get('data')
+    if not isinstance(data, dict) or type(data.get('status')) is not int or data['status'] <= 0:
+        raise SignError('签到结果不明确，请核对金豆明细。')
+    gain = data.get('gainNum')
+    if type(gain) is not int or gain < 0:
+        raise SignError('签到返回的奖励数量不明确，请核对金豆明细。')
+    if gain == 0:
+        voucher = request_json(seventh_day_url, headers, '领取奖励')
+        if not voucher.get('success'):
+            raise SignError('已提交签到，但领取奖励未成功。')
+    after = balance(headers, '签到后查询余额')
+    if after <= before:
+        time.sleep(5)
+        after = balance(headers, '复核余额')
+    if after <= before:
+        raise SignError('签到接口返回成功，但尚未确认余额增加，可能延迟到账，请查看金豆明细。')
+    return f'金豆余额：{before} → {after}（净增 {after - before}）。'
 
-
-# ======== 主函数 ========
 
 def main():
-    # 从 GitHub Secrets 获取配置
-    AccessTokenList = [token.strip() for token in TOKEN_LIST.split(',') if token.strip()]
-    SendKeyList = [key.strip() for key in SEND_KEY_LIST.split(',') if key.strip()]
-
-    # 检查配置是否为空
-    if not AccessTokenList:
-        print("❌ 请设置 TOKEN_LIST")
-        return
-
-    if not SendKeyList:
-        print("❌ 请设置 SEND_KEY_LIST")
-        return
-
-    # 确保长度一致
-    min_length = min(len(AccessTokenList), len(SendKeyList))
-    AccessTokenList = AccessTokenList[:min_length]
-    SendKeyList = SendKeyList[:min_length]
-
-    print(f"🔧 共发现 {min_length} 个账号需要签到")
-
-    # 按 SendKey 分组
-    task_groups = defaultdict(list)
-    for access_token, send_key in zip(AccessTokenList, SendKeyList):
-        task_groups[send_key].append(access_token)
-
-    print(f"📊 共分为 {len(task_groups)} 个通知组")
-
-    # 顺序执行签到任务
-    group_results = {}
-
-    for send_key, tokens in task_groups.items():
-        print(f"\n🚀 开始处理 SendKey: {send_key[:5]}... 的 {len(tokens)} 个账号")
-        results = []
-
-        for i, token in enumerate(tokens):
-            print(f"📝 处理第 {i+1}/{len(tokens)} 个账号...")
-
-            # 执行签到
-            result = sign_in(token)
-            if result is not None:
-                results.append(result)
-
-            # 如果不是最后一个账号，则等待随机时间
-            if i < len(tokens) - 1:
-                wait_time = random.randint(5, 15)
-                print(f"⏳ 等待 {wait_time} 秒后处理下一个账号...")
-                time.sleep(wait_time)
-
-        group_results[send_key] = results
-
-    # 推送通知 - 只在有获取到金豆时才发送
-    print("\n📬 开始检查是否需要发送通知...")
-    notification_sent = False
-
-    for send_key, results in group_results.items():
-        if results:
-            content = "\n\n".join(results)
-            print(f"📤 检测到有金豆获取，准备发送通知给 SendKey: {send_key[:5]}...")
-
-            response = send_msg_by_server(send_key, "嘉立创签到汇总", content)
-
-            if response and response.get('code') == 0:
-                print(f"✅ 通知发送成功！消息ID: {response.get('data', {}).get('pushid', '')}")
-                notification_sent = True
-            else:
-                error_msg = response.get('message') if response else '网络异常或推送服务无响应'
-                print(f"❌ 通知发送失败！错误: {error_msg}")
+    tokens = [item.strip() for item in TOKEN_LIST.split(',')]
+    keys = [item.strip() for item in SEND_KEY_LIST.split(',')]
+    if not all(tokens) or not all(keys) or len(tokens) != len(keys):
+        print('::error::TOKEN_LIST 与 SEND_KEY_LIST 均需填写，且数量必须一致。')
+        return 1
+    messages = defaultdict(list)
+    failed_groups = set()
+    for index, (token, key) in enumerate(zip(tokens, keys), 1):
+        label = f'账号 {index}'
+        try:
+            report = sign_in(token)
+        except SignError as exc:
+            report = str(exc)
+            failed_groups.add(key)
+            print(f'::error::{label}：{report}')
+        except Exception:
+            report = '脚本内部异常，未能确认签到结果。'
+            failed_groups.add(key)
+            print(f'::error::{label}：{report}')
         else:
-            print(f"⏭️ SendKey: {send_key[:5]}... 组内无金豆获取，跳过通知")
+            print(f'{label}：' + ('余额已增加' if report else '今日已签到，本次未验证到账'))
+        if report:
+            messages[key].append(f'{label}：{report}')
+    failed = bool(failed_groups)
+    for key, lines in messages.items():
+        title = '嘉立创签到异常' if key in failed_groups else '嘉立创签到汇总'
+        if not send_msg_by_server(key, title, '\n\n'.join(lines)):
+            print('::error::通知未确认发送成功，请检查通知配置。')
+            failed = True
+        else:
+            print('通知服务已接受推送。')
+    return int(failed)
 
-    if not notification_sent:
-        print("ℹ️ 所有账号均未获取到金豆，无通知发送")
-
-
-# ======== 程序入口 ========
 
 if __name__ == '__main__':
-    print("🏁 嘉立创自动签到任务开始")
-    main()
-    print("🏁 任务执行完毕")
+    raise SystemExit(main())
